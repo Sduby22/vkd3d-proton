@@ -1905,6 +1905,7 @@ static HRESULT d3d12_state_object_compile_pipeline_variant(struct d3d12_rt_state
     VkPipelineShaderStageCreateInfo *stage;
     uint32_t pgroup_offset, pstage_offset;
     unsigned int num_groups_to_export;
+    size_t exports_count_on_entry;
     size_t scratch_allocs_count = 0;
     size_t scratch_allocs_size = 0;
     struct vkd3d_shader_code spirv;
@@ -1919,6 +1920,7 @@ static HRESULT d3d12_state_object_compile_pipeline_variant(struct d3d12_rt_state
     static const VkDynamicState dynamic_states[] = { VK_DYNAMIC_STATE_RAY_TRACING_PIPELINE_STACK_SIZE_KHR };
 
     variant = &object->pipelines[pipeline_variant_index];
+    exports_count_on_entry = data->exports_count;
 
     memset(&compile_args, 0, sizeof(compile_args));
     compile_args.target_extensions = object->device->vk_info.shader_extensions;
@@ -2563,7 +2565,17 @@ static HRESULT d3d12_state_object_compile_pipeline_variant(struct d3d12_rt_state
      * No group is okay if we're exposing individual entry points with
      * ALLOW_EXTERNAL_DEPENDENCIES_ON_LOCAL_DEFINITIONS. */
     if (pstage_offset == 0)
+    {
+        /* A hit group without shaders is not tied to any particular global root signature and
+         * was exported above. Do not leave an export behind which refers to a pipeline we never create. */
+        while (data->exports_count > exports_count_on_entry)
+        {
+            data->exports_count--;
+            vkd3d_free(data->exports[data->exports_count].mangled_export);
+            vkd3d_free(data->exports[data->exports_count].plain_export);
+        }
         return S_OK;
+    }
 
     interface_create_info.sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_INTERFACE_CREATE_INFO_KHR;
     interface_create_info.pNext = NULL;
@@ -2688,12 +2700,36 @@ static void d3d12_state_object_collect_variants(struct d3d12_rt_state_object *ob
     }
 }
 
+static bool d3d12_state_object_pipeline_data_is_shaderless(
+        const struct d3d12_rt_state_object_pipeline_data *data)
+{
+    size_t i;
+
+    /* Nothing can be lowered to a Vulkan pipeline library if there are no stages.
+     * This happens if a COLLECTION only declares hit groups which do not reference any shader.
+     * Such a hit group is still a valid export, and the RTPSO which links the COLLECTION expects
+     * to be able to query a shader identifier for it. */
+    if (data->entry_points_count || data->collections_count || !data->hit_groups_count)
+        return false;
+
+    for (i = 0; i < data->hit_groups_count; i++)
+    {
+        if (data->hit_groups[i]->AnyHitShaderImport ||
+                data->hit_groups[i]->ClosestHitShaderImport ||
+                data->hit_groups[i]->IntersectionShaderImport)
+            return false;
+    }
+
+    return true;
+}
+
 static HRESULT d3d12_state_object_init(struct d3d12_rt_state_object *object,
         struct d3d12_device *device,
         const D3D12_STATE_OBJECT_DESC *desc,
         struct d3d12_rt_state_object *parent)
 {
     struct d3d12_rt_state_object_pipeline_data data;
+    bool defer_shaderless = false;
     HRESULT hr = S_OK;
     unsigned int i;
 
@@ -2724,6 +2760,16 @@ static HRESULT d3d12_state_object_init(struct d3d12_rt_state_object *object,
 
     if (FAILED(hr = d3d12_state_object_parse_subobjects(object, desc, parent, &data)))
         goto fail;
+
+    if (desc->Type == D3D12_STATE_OBJECT_TYPE_COLLECTION && !parent &&
+            d3d12_state_object_pipeline_data_is_shaderless(&data))
+    {
+        /* Vulkan cannot express a pipeline library without any stages,
+         * so hand the hit groups over to whatever pipeline links this COLLECTION. */
+        WARN("Deferring compilation of COLLECTION since it only declares hit groups without shaders.\n");
+        defer_shaderless = true;
+        goto fail;
+    }
 
     if (FAILED(hr = d3d12_state_object_pipeline_data_find_global_state_objects(&data,
             &object->shader_config, &object->pipeline_config)))
@@ -2806,7 +2852,8 @@ static HRESULT d3d12_state_object_init(struct d3d12_rt_state_object *object,
     return S_OK;
 
 fail:
-    if (object->flags & D3D12_STATE_OBJECT_FLAG_ALLOW_LOCAL_DEPENDENCIES_ON_EXTERNAL_DEFINITIONS)
+    if (defer_shaderless ||
+            (object->flags & D3D12_STATE_OBJECT_FLAG_ALLOW_LOCAL_DEPENDENCIES_ON_EXTERNAL_DEFINITIONS))
     {
         /* If we allow local dependencies on external definitions, it's very plausible we'll fail
          * a compilation. Defer this compilation. Need to keep alive what we parsed,
@@ -2814,7 +2861,8 @@ fail:
          * Native drivers tend to compile what they can up-front, but partially compiling a pipeline
          * will be too painful and there seems to be no spec requirement to do that, so
          * we'll do the easiest thing. If we can compile everything, go for it. Otherwise, punt to link time. */
-        WARN("Deferring compilation of COLLECTION due to ALLOW_LOCAL_DEPENDENCIES_ON_EXTERNAL_DEFINITIONS.\n");
+        if (!defer_shaderless)
+            WARN("Deferring compilation of COLLECTION due to ALLOW_LOCAL_DEPENDENCIES_ON_EXTERNAL_DEFINITIONS.\n");
         d3d12_state_object_cleanup(object);
         object->deferred_data = d3d12_state_object_pipeline_data_defer(&data, object->device);
         if (FAILED(hr = vkd3d_private_store_init(&object->private_store)))
